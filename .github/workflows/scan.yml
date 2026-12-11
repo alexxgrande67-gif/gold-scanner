@@ -94,3 +94,82 @@ jobs:
         run: python scanner.py
 
       - name: Persist selected settings, scanner state and caches
+        env:
+          FB_1D_SWING: ${{ inputs.fb_1d_swing || '1' }}
+          FB_1D_MIN_SWING_ATR: ${{ inputs.fb_1d_min_swing_atr || '1' }}
+          FB_1D_MERGE_ATR: ${{ inputs.fb_1d_merge_atr || '0.5' }}
+          FB_1D_LEAVE_ATR: ${{ inputs.fb_1d_leave_atr || '0.5' }}
+          FB_4H_SWING: ${{ inputs.fb_4h_swing || '1' }}
+          FB_4H_MIN_SWING_ATR: ${{ inputs.fb_4h_min_swing_atr || '1' }}
+          FB_4H_MERGE_ATR: ${{ inputs.fb_4h_merge_atr || '0.5' }}
+          FB_4H_LEAVE_ATR: ${{ inputs.fb_4h_leave_atr || '0.5' }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path('.github/workflows/scan.yml')
+          lines = path.read_text(encoding='utf-8').splitlines()
+          keys = {
+              'fb_1d_swing': 'FB_1D_SWING',
+              'fb_1d_min_swing_atr': 'FB_1D_MIN_SWING_ATR',
+              'fb_1d_merge_atr': 'FB_1D_MERGE_ATR',
+              'fb_1d_leave_atr': 'FB_1D_LEAVE_ATR',
+              'fb_4h_swing': 'FB_4H_SWING',
+              'fb_4h_min_swing_atr': 'FB_4H_MIN_SWING_ATR',
+              'fb_4h_merge_atr': 'FB_4H_MERGE_ATR',
+              'fb_4h_leave_atr': 'FB_4H_LEAVE_ATR',
+          }
+
+          for input_name, env_name in keys.items():
+              value = os.environ.get(env_name, '').strip()
+              if not re.fullmatch(r'\d+(?:\.\d+)?', value):
+                  raise SystemExit(f'Invalid numeric value for {input_name}: {value!r}')
+
+              input_line = f'      {input_name}:'
+              try:
+                  start = lines.index(input_line)
+              except ValueError:
+                  raise SystemExit(f'Input not found in workflow: {input_name}')
+
+              default_index = None
+              for index in range(start + 1, len(lines)):
+                  line = lines[index]
+                  if line.startswith('      ') and not line.startswith('        '):
+                      break
+                  if line.startswith('        default:'):
+                      default_index = index
+                      break
+
+              if default_index is None:
+                  raise SystemExit(f'Default not found for {input_name}')
+
+              lines[default_index] = f"        default: '{value}'"
+
+          path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add .github/workflows/scan.yml
+
+          if [ -f state.json ]; then
+            git add state.json
+          fi
+
+          if [ -f daily_cache.json ]; then
+            git add daily_cache.json
+          fi
+
+          if [ -f four_hour_cache.json ]; then
+            git add four_hour_cache.json
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update scanner settings, state and caches [skip ci]"
+            git push
+          else
+            echo "No settings, state or cache changes to save."
+          fi
