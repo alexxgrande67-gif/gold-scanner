@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """GOLD SCANNER scheduled backend. Optimized OKX/Gate.io scanner."""
 
@@ -9,7 +10,6 @@ import math
 import os
 import time
 import threading
-from io import BytesIO
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from requests.adapters import HTTPAdapter
-from PIL import Image, ImageDraw, ImageFont
 
 
 # ============================================================
@@ -51,13 +50,149 @@ _four_hour_cache = {
 }
 _four_hour_cache_lock = threading.Lock()
 
-# False-breakout parameters
-FB = {
+# Independent false-breakout parameters for each timeframe.
+DEFAULT_FB = {
     "swing": 1,
     "minSwingAtr": 1,
     "mergeAtr": 0.5,
     "leaveAtr": 0.5
 }
+FB_1D = DEFAULT_FB.copy()
+FB_4H = DEFAULT_FB.copy()
+
+# Minimum age of a level at the moment it is touched/broken.
+DEFAULT_MIN_LEVEL_AGE_DAYS = {"1D": 5, "4H": 1}
+MIN_LEVEL_AGE_DAYS = DEFAULT_MIN_LEVEL_AGE_DAYS.copy()
+SETTINGS_FILE = Path("settings.json")
+
+
+def _parse_level_params(raw, current, label):
+    values = [part.strip() for part in raw.split(",")]
+    keys = ("swing", "minSwingAtr", "mergeAtr", "leaveAtr")
+    if len(values) != 4:
+        raise ValueError(
+            f"{label}: enter four comma-separated positions: "
+            "swing,minSwingAtr,mergeAtr,leaveAtr; "
+            "leave unchanged positions empty"
+        )
+
+    parsed = current.copy()
+    for key, value in zip(keys, values):
+        if value == "":
+            continue
+        try:
+            parsed[key] = int(value) if key == "swing" else float(value)
+        except ValueError as exc:
+            raise ValueError(f"{label}: invalid value for {key}") from exc
+
+    if parsed["swing"] < 1:
+        raise ValueError(f"{label}: swing must be at least 1")
+    if parsed["minSwingAtr"] <= 0:
+        raise ValueError(f"{label}: minSwingAtr must be greater than 0")
+    if parsed["mergeAtr"] < 0 or parsed["leaveAtr"] < 0:
+        raise ValueError(f"{label}: mergeAtr and leaveAtr cannot be negative")
+    return parsed
+
+
+def _parse_age_days(raw, current):
+    values = [part.strip() for part in raw.split(",")]
+    if len(values) != 2:
+        raise ValueError(
+            "MANUAL_MIN_LEVEL_AGE_DAYS must contain daily,4H values"
+        )
+    result = current.copy()
+    for key, value in zip(("1D", "4H"), values):
+        if value == "":
+            continue
+        try:
+            days = int(value)
+        except ValueError as exc:
+            raise ValueError(f"Minimum age for {key} must be an integer") from exc
+        if not 1 <= days <= 365:
+            raise ValueError(f"Minimum age for {key} must be from 1 to 365 days")
+        result[key] = days
+    return result
+
+
+def load_and_update_settings():
+    global FB_1D, FB_4H, MIN_LEVEL_AGE_DAYS
+
+    settings = {
+        "version": 1,
+        "daily": DEFAULT_FB.copy(),
+        "4h": DEFAULT_FB.copy(),
+        "min_level_age_days": DEFAULT_MIN_LEVEL_AGE_DAYS.copy(),
+    }
+
+    if SETTINGS_FILE.exists():
+        try:
+            stored = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if stored.get("version") == 1:
+                for section, defaults in (("daily", DEFAULT_FB), ("4h", DEFAULT_FB)):
+                    candidate = stored.get(section, {})
+                    merged = defaults.copy()
+                    merged.update({
+                        key: candidate[key]
+                        for key in defaults
+                        if key in candidate
+                    })
+                    settings[section] = merged
+
+                ages = stored.get("min_level_age_days", {})
+                for timeframe in ("1D", "4H"):
+                    value = int(ages.get(timeframe, settings["min_level_age_days"][timeframe]))
+                    if not 1 <= value <= 365:
+                        raise ValueError(
+                            f"Saved minimum age for {timeframe} is outside 1..365"
+                        )
+                    settings["min_level_age_days"][timeframe] = value
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cannot load {SETTINGS_FILE}: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    # Only non-empty values from a manually submitted workflow run override
+    # saved settings. External cron runs pass empty values and keep settings.
+    daily_raw = os.getenv("MANUAL_DAILY_LEVELS", "").strip()
+    four_hour_raw = os.getenv("MANUAL_4H_LEVELS", "").strip()
+    age_raw = os.getenv("MANUAL_MIN_LEVEL_AGE_DAYS", "").strip()
+
+    changed = False
+    if daily_raw:
+        settings["daily"] = _parse_level_params(
+            daily_raw, settings["daily"], "Daily levels"
+        )
+        changed = True
+    if four_hour_raw:
+        settings["4h"] = _parse_level_params(
+            four_hour_raw, settings["4h"], "4H levels"
+        )
+        changed = True
+    if age_raw:
+        settings["min_level_age_days"] = _parse_age_days(
+            age_raw, settings["min_level_age_days"]
+        )
+        changed = True
+
+    FB_1D = settings["daily"]
+    FB_4H = settings["4h"]
+    MIN_LEVEL_AGE_DAYS = settings["min_level_age_days"]
+
+    # Create settings.json on the first run, and update it only when
+    # a manual value was supplied or the file did not exist.
+    if changed or not SETTINGS_FILE.exists():
+        SETTINGS_FILE.write_text(
+            json.dumps(settings, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    print(
+        "[SETTINGS] "
+        f"1D={FB_1D}; 4H={FB_4H}; "
+        f"minimum level age: 1D={MIN_LEVEL_AGE_DAYS['1D']}d, "
+        f"4H={MIN_LEVEL_AGE_DAYS['4H']}d",
+        flush=True,
+    )
 
 TOP_UNIVERSE = 1000
 MAX_MONITORED = int(os.getenv("MAX_MONITORED", "1000"))
@@ -81,370 +216,6 @@ ACTIVE_EXCHANGE = "okx"
 _thread_local = threading.local()
 _request_lock = threading.Lock()
 _last_request_time = 0.0
-
-
-# ============================================================
-# CHART GENERATION
-# ============================================================
-
-CHART_WIDTH = 1400
-CHART_HEIGHT = 800
-
-CHART_BACKGROUND = (13, 17, 23)
-CHART_GRID = (35, 42, 52)
-CHART_UP = (38, 190, 120)
-CHART_DOWN = (230, 75, 85)
-CHART_LEVEL = (245, 195, 55)
-CHART_HIGHLIGHT = (35, 220, 115)
-
-
-def _chart_font(size):
-    """Load a font available on GitHub Actions/Linux."""
-
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf"
-    ]
-
-    for font_path in candidates:
-        try:
-            return ImageFont.truetype(font_path, size)
-        except OSError:
-            continue
-
-    return ImageFont.load_default()
-
-
-def make_signal_chart(event):
-    """
-    Create a clean candlestick chart for a signal.
-
-    The chart contains:
-    - candles from the level formation candle to the signal candle;
-    - at least 60 preceding candles when available;
-    - a yellow dashed horizontal level starting at the formation candle;
-    - a green outline around the signal candle.
-
-    No additional captions, indicators or logos are drawn.
-    """
-
-    bars = event.get("_chart_bars")
-    signal_index = event.get("_chart_index")
-    level_index = event.get("_chart_level_index")
-
-    if not bars or signal_index is None or level_index is None:
-        raise ValueError("Chart candle data is missing")
-
-    if not (0 <= signal_index < len(bars)):
-        raise ValueError("Invalid signal candle index")
-
-    if not (0 <= level_index < len(bars)):
-        raise ValueError("Invalid level formation candle index")
-
-    if level_index > signal_index:
-        raise ValueError("Level formation candle is after signal candle")
-
-    visible = bars[:signal_index + 1]
-
-    if not visible:
-        raise ValueError("No candles available for chart")
-
-    image = Image.new(
-        "RGB",
-        (CHART_WIDTH, CHART_HEIGHT),
-        CHART_BACKGROUND
-    )
-
-    draw = ImageDraw.Draw(image)
-
-    # --------------------------------------------------------
-    # Chart layout
-    # --------------------------------------------------------
-
-    plot_left = 80
-    plot_right = 1300
-    plot_top = 65
-    plot_bottom = 735
-
-    candle_area_right = 1050
-
-    plot_height = plot_bottom - plot_top
-    candle_area_width = candle_area_right - plot_left
-
-    # --------------------------------------------------------
-    # Price range and automatic scaling
-    # --------------------------------------------------------
-
-    level_price = float(event["price"])
-
-    price_high = max(
-        float(bar["high"])
-        for bar in visible
-    )
-
-    price_low = min(
-        float(bar["low"])
-        for bar in visible
-    )
-
-    price_high = max(price_high, level_price)
-    price_low = min(price_low, level_price)
-
-    price_range = price_high - price_low
-
-    if price_range <= 0:
-        price_range = max(abs(price_high) * 0.01, 0.000001)
-
-    padding = price_range * 0.08
-
-    price_max = price_high + padding
-    price_min = price_low - padding
-
-    full_range = price_max - price_min
-
-    if full_range <= 0:
-        raise ValueError("Invalid chart price range")
-
-    def price_to_y(price):
-        return int(
-            plot_top
-            + (price_max - price) / full_range * plot_height
-        )
-
-    # --------------------------------------------------------
-    # Subtle horizontal grid
-    # --------------------------------------------------------
-
-    for i in range(6):
-        y = int(
-            plot_top
-            + i * plot_height / 5
-        )
-
-        draw.line(
-            (plot_left, y, plot_right, y),
-            fill=CHART_GRID,
-            width=1
-        )
-
-    # --------------------------------------------------------
-    # Candlesticks
-    # --------------------------------------------------------
-
-    count = len(visible)
-
-    spacing = candle_area_width / max(count, 1)
-
-    candle_width = max(
-        1,
-        min(12, int(spacing * 0.62))
-    )
-
-    signal_candle_box = None
-    candle_centers = []
-
-    for i, bar in enumerate(visible):
-        x = int(
-            plot_left
-            + spacing * (i + 0.5)
-        )
-
-        candle_centers.append(x)
-
-        op = float(bar["open"])
-        hi = float(bar["high"])
-        lo = float(bar["low"])
-        cl = float(bar["close"])
-
-        color = (
-            CHART_UP
-            if cl >= op
-            else CHART_DOWN
-        )
-
-        y_high = price_to_y(hi)
-        y_low = price_to_y(lo)
-        y_open = price_to_y(op)
-        y_close = price_to_y(cl)
-
-        # Candle wick
-        draw.line(
-            (x, y_high, x, y_low),
-            fill=color,
-            width=2
-        )
-
-        # Candle body
-        body_top = min(y_open, y_close)
-        body_bottom = max(y_open, y_close)
-
-        if body_bottom - body_top < 2:
-            body_bottom = body_top + 2
-
-        half_width = max(0, candle_width // 2)
-
-        draw.rectangle(
-            (
-                x - half_width,
-                body_top,
-                x + half_width,
-                body_bottom
-            ),
-            fill=color,
-            outline=color
-        )
-
-        # Save the signal candle coordinates.
-        if i == signal_index:
-            signal_candle_box = (
-                x,
-                y_high,
-                y_low
-            )
-
-    # --------------------------------------------------------
-    # Yellow dashed horizontal level
-    # Starts exactly at the level formation candle.
-    # --------------------------------------------------------
-
-    level_y = price_to_y(level_price)
-
-    formation_x = candle_centers[level_index]
-
-    level_start_x = max(
-        plot_left,
-        int(formation_x - spacing / 2)
-    )
-
-    dash_length = 13
-    dash_gap = 9
-
-    x = level_start_x
-
-    while x < plot_right:
-        x_end = min(
-            x + dash_length,
-            plot_right
-        )
-
-        draw.line(
-            (x, level_y, x_end, level_y),
-            fill=CHART_LEVEL,
-            width=2
-        )
-
-        x += dash_length + dash_gap
-
-    # --------------------------------------------------------
-    # Price label on the right
-    # --------------------------------------------------------
-
-    font = _chart_font(21)
-
-    price_text = f"{level_price:.12g}"
-
-    text_bbox = draw.textbbox(
-        (0, 0),
-        price_text,
-        font=font
-    )
-
-    text_width = text_bbox[2] - text_bbox[0]
-    text_height = text_bbox[3] - text_bbox[1]
-
-    label_padding_x = 12
-    label_padding_y = 8
-
-    label_left = 1080
-    label_right = min(
-        CHART_WIDTH - 20,
-        label_left
-        + text_width
-        + label_padding_x * 2
-    )
-
-    label_top = level_y - text_height // 2 - label_padding_y
-    label_bottom = level_y + text_height // 2 + label_padding_y
-
-    # Keep the price label inside the image.
-    if label_top < 10:
-        shift = 10 - label_top
-        label_top += shift
-        label_bottom += shift
-
-    if label_bottom > CHART_HEIGHT - 10:
-        shift = label_bottom - (CHART_HEIGHT - 10)
-        label_top -= shift
-        label_bottom -= shift
-
-    draw.rectangle(
-        (
-            label_left,
-            label_top,
-            label_right,
-            label_bottom
-        ),
-        fill=CHART_BACKGROUND,
-        outline=CHART_LEVEL,
-        width=2
-    )
-
-    draw.text(
-        (
-            label_left + label_padding_x,
-            label_top + label_padding_y - 2
-        ),
-        price_text,
-        fill=CHART_LEVEL,
-        font=font
-    )
-
-    # --------------------------------------------------------
-    # Green outline around the signal candle
-    # Includes the entire wick.
-    # --------------------------------------------------------
-
-    if signal_candle_box is None:
-        raise ValueError("Signal candle was not drawn")
-
-    signal_x, signal_high_y, signal_low_y = signal_candle_box
-
-    highlight_padding_x = 10
-    highlight_padding_y = 9
-
-    box_left = signal_x - candle_width // 2 - highlight_padding_x
-    box_right = signal_x + candle_width // 2 + highlight_padding_x
-
-    box_top = signal_high_y - highlight_padding_y
-    box_bottom = signal_low_y + highlight_padding_y
-
-    draw.rectangle(
-        (
-            box_left,
-            box_top,
-            box_right,
-            box_bottom
-        ),
-        outline=CHART_HIGHLIGHT,
-        width=3
-    )
-
-    # --------------------------------------------------------
-    # Return PNG in memory.
-    # --------------------------------------------------------
-
-    output = BytesIO()
-
-    image.save(
-        output,
-        format="PNG",
-        optimize=True
-    )
-
-    output.seek(0)
-
-    return output
 
 
 # ============================================================
@@ -1285,9 +1056,9 @@ def atr_series(days, period=14):
     return out
 
 
-def fb_events(days):
+def fb_events(days, fb):
     n = len(days)
-    L = FB["swing"]
+    L = fb["swing"]
 
     atr = atr_series(days, 14)
     ev = [None] * n
@@ -1337,13 +1108,13 @@ def fb_events(days):
 
         strong_h = (
             is_h
-            and hp - sw_lo >= a * FB["minSwingAtr"]
+            and hp - sw_lo >= a * fb["minSwingAtr"]
             and max_a < hp
         )
 
         strong_l = (
             is_l
-            and sw_hi - lp >= a * FB["minSwingAtr"]
+            and sw_hi - lp >= a * fb["minSwingAtr"]
             and min_a > lp
         )
 
@@ -1372,7 +1143,7 @@ def fb_events(days):
     return ev, atr
 
 
-def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
+def fb_compute(days, m5, fb, min_level_age_days, now_ms=None, interval_seconds=86400):
     """
     Build levels on the selected timeframe and detect their
     false-breakout/touch events using 5-minute candles.
@@ -1386,7 +1157,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
     """
 
     n = len(days)
-    L = FB["swing"]
+    L = fb["swing"]
 
     if n < L * 2 + 20:
         return {
@@ -1394,7 +1165,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
             "events": []
         }
 
-    ev, atr = fb_events(days)
+    ev, atr = fb_events(days, fb)
 
     H = []
     Lo = []
@@ -1402,7 +1173,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
     def add(arr, side, it, a):
         if any(
             abs(x["price"] - it["price"])
-            <= a * FB["mergeAtr"]
+            <= a * fb["mergeAtr"]
             for x in arr
         ):
             return
@@ -1490,7 +1261,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
             or b["time"] + 300 <= now_sec
         )
 
-        D = FB["leaveAtr"] * (
+        D = fb["leaveAtr"] * (
             atr[cur - 1] or atr[cur] or 0
         )
 
@@ -1566,6 +1337,12 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
                 x for x in Lo
                 if x["st"] != 2
             ]
+
+    minimum_age_seconds = int(min_level_age_days) * 86400
+    events = [
+        event for event in events
+        if event["touch"] - event["time"] >= minimum_age_seconds
+    ]
 
     return {
         "levels": H + Lo,
@@ -1649,63 +1426,6 @@ def telegram_post(message, timeout=20):
         return False
 
 
-def telegram_post_photo(message, photo, timeout=30):
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-
-    if not token or not chat_id:
-        print(
-            "[ERROR] Telegram credentials are missing",
-            flush=True
-        )
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendPhoto"
-
-    try:
-        photo.seek(0)
-
-        response = requests.post(
-            url,
-            data={
-                "chat_id": chat_id,
-                "caption": message,
-                "parse_mode": "HTML"
-            },
-            files={
-                "photo": (
-                    "gold_scanner_signal.png",
-                    photo,
-                    "image/png"
-                )
-            },
-            timeout=timeout
-        )
-
-        response.raise_for_status()
-        result = response.json()
-
-        if result.get("ok") is True:
-            return True
-
-        print(
-            "[ERROR] Telegram rejected chart: "
-            + str(result.get("description", "unknown error")),
-            flush=True
-        )
-
-        return False
-
-    except Exception as exc:
-        print(
-            f"[ERROR] Telegram chart delivery failed: "
-            f"{type(exc).__name__}: {exc}",
-            flush=True
-        )
-
-        return False
-
-
 def send_telegram(sym, event, atr_pct):
     side = (
         "ШОРТ 🔴"
@@ -1739,29 +1459,9 @@ def send_telegram(sym, event, atr_pct):
         "━━━━━━━━━━━━━━"
     )
 
-    # First try to send the chart with the signal caption.
-    try:
-        chart = make_signal_chart(event)
-
-        if telegram_post_photo(message, chart):
-            print(
-                f"[TELEGRAM] Sent chart: {sym} | {timeframe}",
-                flush=True
-            )
-            return True
-
-    except Exception as exc:
-        print(
-            f"[CHART] Cannot create chart for {sym}: "
-            f"{type(exc).__name__}: {exc}",
-            flush=True
-        )
-
-    # If chart creation or photo delivery failed,
-    # send the original text notification.
     if telegram_post(message):
         print(
-            f"[TELEGRAM] Sent text fallback: {sym} | {timeframe}",
+            f"[TELEGRAM] Sent: {sym} | {timeframe}",
             flush=True
         )
         return True
@@ -1800,125 +1500,6 @@ def send_telegram_test():
     )
 
     return False
-
-
-# ============================================================
-# CHART CANDLE ATTACHMENT
-# ============================================================
-
-def _attach_chart_candle(event, timeframe_bars, interval_seconds):
-    """
-    Find:
-    1. The timeframe candle containing the 5m signal.
-    2. The exact timeframe candle that formed the level.
-
-    Keep 60 candles before the signal when possible.
-    Never cut off the actual level formation candle.
-    """
-
-    if not timeframe_bars:
-        return
-
-    touch_time = int(event["touch"])
-    formation_time = int(event["time"])
-
-    # --------------------------------------------------------
-    # Find signal candle
-    # --------------------------------------------------------
-
-    signal_index = None
-
-    for i, bar in enumerate(timeframe_bars):
-        candle_start = int(bar["time"])
-        candle_end = candle_start + interval_seconds
-
-        if candle_start <= touch_time < candle_end:
-            signal_index = i
-            break
-
-    # Fallback: latest candle that started before signal time.
-    if signal_index is None:
-        candidates = [
-            i
-            for i, bar in enumerate(timeframe_bars)
-            if int(bar["time"]) <= touch_time
-        ]
-
-        if not candidates:
-            raise ValueError(
-                "Cannot find signal timeframe candle"
-            )
-
-        signal_index = candidates[-1]
-
-    # --------------------------------------------------------
-    # Find exact level formation candle
-    # --------------------------------------------------------
-
-    formation_index = None
-
-    for i, bar in enumerate(timeframe_bars):
-        if int(bar["time"]) == formation_time:
-            formation_index = i
-            break
-
-    # Fallback in case exchange timestamps differ slightly.
-    if formation_index is None:
-        candidates = [
-            i
-            for i, bar in enumerate(timeframe_bars)
-            if int(bar["time"]) <= formation_time
-        ]
-
-        if not candidates:
-            raise ValueError(
-                "Cannot find level formation candle"
-            )
-
-        formation_index = candidates[-1]
-
-    if formation_index > signal_index:
-        raise ValueError(
-            "Level formation candle is later than signal candle"
-        )
-
-    # --------------------------------------------------------
-    # Keep 60 candles before signal, but never cut off
-    # the candle that formed the level.
-    # --------------------------------------------------------
-
-    sixty_candles_start = max(
-        0,
-        signal_index - 60
-    )
-
-    start_index = min(
-        sixty_candles_start,
-        formation_index
-    )
-
-    selected_bars = timeframe_bars[
-        start_index:signal_index + 1
-    ]
-
-    event["_chart_bars"] = [
-        {
-            "time": int(bar["time"]),
-            "open": float(bar["open"]),
-            "high": float(bar["high"]),
-            "low": float(bar["low"]),
-            "close": float(bar["close"])
-        }
-        for bar in selected_bars
-    ]
-
-    event["_chart_index"] = (
-        signal_index - start_index
-    )
-
-    event["_chart_level_index"] = (
-        formation_index - start_index
-    )
 
 
 # ============================================================
@@ -2082,6 +1663,8 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         daily_result = fb_compute(
             days,
             m5,
+            FB_1D,
+            MIN_LEVEL_AGE_DAYS["1D"],
             interval_seconds=86400
         )
 
@@ -2094,6 +1677,8 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         four_hour_result = fb_compute(
             four_hours,
             m5,
+            FB_4H,
+            MIN_LEVEL_AGE_DAYS["4H"],
             interval_seconds=14400
         )
 
@@ -2113,23 +1698,6 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
                 seed_keys.append(key)
 
             elif key not in seen_snapshot:
-
-                # NEW FILTER:
-                # Daily level must be at least 5 days old
-                # at the moment of the breakout.
-                level_age_seconds = (
-                    event["touch"] - event["time"]
-                )
-
-                if level_age_seconds < 5 * 86400:
-                    continue
-
-                _attach_chart_candle(
-                    event,
-                    days,
-                    86400
-                )
-
                 discovered.append(
                     (sym, event, daily_atr_pct, key)
                 )
@@ -2147,23 +1715,6 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
                 seed_keys.append(key)
 
             elif key not in seen_snapshot:
-
-                # NEW FILTER:
-                # 4H level must be at least 24 hours old
-                # at the moment of the breakout.
-                level_age_seconds = (
-                    event["touch"] - event["time"]
-                )
-
-                if level_age_seconds < 24 * 3600:
-                    continue
-
-                _attach_chart_candle(
-                    event,
-                    four_hours,
-                    14400
-                )
-
                 discovered.append(
                     (sym, event, four_hour_atr_pct, key)
                 )
@@ -2200,14 +1751,10 @@ def main():
         flush=True
     )
 
+    load_and_update_settings()
+
     print(
-        f"[CONFIG] swing={FB['swing']}; "
-        f"minSwingAtr={FB['minSwingAtr']}; "
-        f"mergeAtr={FB['mergeAtr']}; "
-        f"leaveAtr={FB['leaveAtr']}; "
-        f"daily=1D; "
-        f"additional=4H; "
-        f"max_monitored={MAX_MONITORED}; "
+        f"[CONFIG] max_monitored={MAX_MONITORED}; "
         f"workers={SCAN_WORKERS}; "
         f"http_retries={HTTP_RETRIES}",
         flush=True
@@ -2373,19 +1920,6 @@ def main():
     )
 
     for sym, event, atr_pct, key in discovered:
-
-        # Не отправляем сигналы старше 15 минут
-        signal_age = time.time() - event["touch"]
-
-        if signal_age > 15 * 60:
-            print(
-                f"[SKIP OLD SIGNAL] {sym} | "
-                f"{event.get('timeframe', '1D')} | "
-                f"возраст сигнала: {signal_age / 60:.1f} мин.",
-                flush=True
-            )
-            continue
-
         side = (
             "ЛОЖНЫЙ ПРОБОЙ ВВЕРХ"
             if event["side"] == "H"
