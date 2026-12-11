@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "daily": {
+    "swing": 1,
+    "minSwingAtr": 1,
+    "mergeAtr": 0.5,
+    "leaveAtr": 0.5
+  },
+  "4h": {
+    "swing": 1,
+    "minSwingAtr": 1,
+    "mergeAtr": 0.5,
+    "leaveAtr": 0.5
+  },
+  "min_level_age_days": {
+    "1D": 5,
+    "4H": 1
+  }
+}
