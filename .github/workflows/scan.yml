@@ -1,4 +1,3 @@
-
 name: GOLD SCANNER - external and manual запуск
 
 on:
@@ -9,6 +8,48 @@ on:
         required: false
         type: boolean
         default: false
+
+      fb_1d_swing:
+        description: '1D: сила свинга (1-20)'
+        required: false
+        type: number
+        default: 1
+      fb_1d_min_swing_atr:
+        description: '1D: минимальная сила движения в ATR (0.25-10)'
+        required: false
+        type: number
+        default: 1
+      fb_1d_merge_atr:
+        description: '1D: объединение близких уровней в ATR (0-5)'
+        required: false
+        type: number
+        default: 0.5
+      fb_1d_leave_atr:
+        description: '1D: расстояние ухода цены для удаления уровня в ATR (0-5)'
+        required: false
+        type: number
+        default: 0.5
+
+      fb_4h_swing:
+        description: '4H: сила свинга (1-20)'
+        required: false
+        type: number
+        default: 1
+      fb_4h_min_swing_atr:
+        description: '4H: минимальная сила движения в ATR (0.25-10)'
+        required: false
+        type: number
+        default: 1
+      fb_4h_merge_atr:
+        description: '4H: объединение близких уровней в ATR (0-5)'
+        required: false
+        type: number
+        default: 0.5
+      fb_4h_leave_atr:
+        description: '4H: расстояние ухода цены для удаления уровня в ATR (0-5)'
+        required: false
+        type: number
+        default: 0.5
 
 permissions:
   contents: write
@@ -41,26 +82,15 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TEST: ${{ inputs.telegram_test && '1' || '0' }}
           MAX_MONITORED: '1000'
+          FB_1D_SWING: ${{ inputs.fb_1d_swing }}
+          FB_1D_MIN_SWING_ATR: ${{ inputs.fb_1d_min_swing_atr }}
+          FB_1D_MERGE_ATR: ${{ inputs.fb_1d_merge_atr }}
+          FB_1D_LEAVE_ATR: ${{ inputs.fb_1d_leave_atr }}
+          FB_4H_SWING: ${{ inputs.fb_4h_swing }}
+          FB_4H_MIN_SWING_ATR: ${{ inputs.fb_4h_min_swing_atr }}
+          FB_4H_MERGE_ATR: ${{ inputs.fb_4h_merge_atr }}
+          FB_4H_LEAVE_ATR: ${{ inputs.fb_4h_leave_atr }}
         run: python scanner.py
 
-      - name: Save scanner state and caches
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add state.json
-
-          if [ -f daily_cache.json ]; then
-            git add daily_cache.json
-          fi
-
-          if [ -f 4h_cache.json ]; then
-            git add 4h_cache.json
-          fi
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Update scanner state and caches [skip ci]"
-            git push
-          else
-            echo "No state or cache changes to save."
-          fi
+      - name: Persist selected settings, scanner state and caches
+        env:
