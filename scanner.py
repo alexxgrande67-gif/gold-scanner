@@ -28,6 +28,7 @@ OKX = "https://www.okx.com"
 GATE = "https://api.gateio.ws/api/v4"
 
 STATE_FILE = Path("state.json")
+SUBSCRIBERS_FILE = Path("subscribers.json")
 
 # Daily candles cache
 DAILY_CACHE_FILE = Path("daily_cache.json")
@@ -1737,9 +1738,151 @@ def load_state():
 # TELEGRAM
 # ============================================================
 
-def telegram_post(message, timeout=20):
+def _telegram_api(method, *, json_payload=None, timeout=20):
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    try:
+        response = requests.post(url, json=json_payload or {}, timeout=timeout)
+        response.raise_for_status()
+        result = response.json()
+        if result.get("ok") is True:
+            return result.get("result")
+        print(f"[TELEGRAM] {method} rejected: {result.get('description', 'unknown error')}", flush=True)
+    except Exception as exc:
+        print(f"[TELEGRAM] {method} failed: {type(exc).__name__}: {exc}", flush=True)
+    return None
+
+
+def load_subscribers():
+    if not SUBSCRIBERS_FILE.exists():
+        return {"version": 1, "update_offset": 0, "subscribers": []}
+    try:
+        data = json.loads(SUBSCRIBERS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("root must be an object")
+        data.setdefault("version", 1)
+        data.setdefault("update_offset", 0)
+        data.setdefault("subscribers", [])
+        if not isinstance(data["subscribers"], list):
+            raise ValueError("subscribers must be a list")
+        return data
+    except Exception as exc:
+        raise RuntimeError(f"Cannot read subscribers.json: {exc}") from exc
+
+
+def save_subscribers(data):
+    SUBSCRIBERS_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8"
+    )
+
+
+def register_telegram_subscribers():
+    """Poll Telegram updates and persist /start and /stop subscriptions."""
+    if not os.getenv("TELEGRAM_BOT_TOKEN"):
+        print("[SUBSCRIBERS] Bot token missing; registration polling skipped", flush=True)
+        return
+
+    data = load_subscribers()
+    offset = int(data.get("update_offset", 0) or 0)
+    subscribers = {
+        str(item.get("chat_id")): item
+        for item in data["subscribers"]
+        if isinstance(item, dict) and item.get("chat_id") is not None
+    }
+
+    updates = _telegram_api(
+        "getUpdates",
+        json_payload={
+            "offset": offset,
+            "timeout": 0,
+            "allowed_updates": ["message"]
+        },
+        timeout=15
+    )
+    if updates is None:
+        print("[SUBSCRIBERS] Could not read Telegram updates; keeping saved list", flush=True)
+        return
+
+    changed = False
+    for update in updates:
+        update_id = int(update.get("update_id", 0))
+        data["update_offset"] = max(int(data.get("update_offset", 0) or 0), update_id + 1)
+        message = update.get("message") or {}
+        chat = message.get("chat") or {}
+        if chat.get("type") != "private" or chat.get("id") is None:
+            continue
+
+        chat_id = str(chat["id"])
+        text_value = (message.get("text") or "").strip()
+        command = text_value.split()[0].split("@")[0].lower() if text_value else ""
+
+        if command in ("/start", "/subscribe"):
+            subscribers[chat_id] = {
+                "chat_id": int(chat_id),
+                "first_name": chat.get("first_name", ""),
+                "username": chat.get("username", ""),
+                "subscribed_at": int(time.time())
+            }
+            changed = True
+            _telegram_api(
+                "sendMessage",
+                json_payload={
+                    "chat_id": int(chat_id),
+                    "text": (
+                        "🟡 GOLD SCANNER\n\n"
+                        "Вы подписаны на персональную рассылку сигналов. "
+                        "Новые алерты и графики будут приходить сюда.\n\n"
+                        "Чтобы отключить рассылку, отправьте /stop."
+                    )
+                },
+                timeout=15
+            )
+            print(f"[SUBSCRIBERS] Registered chat_id={chat_id}", flush=True)
+
+        elif command in ("/stop", "/unsubscribe"):
+            if chat_id in subscribers:
+                subscribers.pop(chat_id, None)
+                changed = True
+            _telegram_api(
+                "sendMessage",
+                json_payload={
+                    "chat_id": int(chat_id),
+                    "text": "Рассылка GOLD SCANNER отключена. Чтобы подписаться снова, отправьте /start."
+                },
+                timeout=15
+            )
+            print(f"[SUBSCRIBERS] Unsubscribed chat_id={chat_id}", flush=True)
+
+    data["subscribers"] = sorted(subscribers.values(), key=lambda x: int(x["chat_id"]))
+    if updates or changed or not SUBSCRIBERS_FILE.exists():
+        save_subscribers(data)
+    print(f"[SUBSCRIBERS] Active personal subscribers: {len(data['subscribers'])}", flush=True)
+
+
+def telegram_target_ids():
+    """Return the owner chat plus all opted-in private subscribers, without duplicates."""
+    targets = []
+    owner = os.getenv("TELEGRAM_CHAT_ID")
+    if owner:
+        targets.append(str(owner))
+    try:
+        data = load_subscribers()
+        targets.extend(
+            str(item["chat_id"])
+            for item in data.get("subscribers", [])
+            if isinstance(item, dict) and item.get("chat_id") is not None
+        )
+    except Exception as exc:
+        print(f"[SUBSCRIBERS] Cannot load recipients: {exc}", flush=True)
+    return list(dict.fromkeys(targets))
+
+
+def telegram_post(message, timeout=20, chat_id=None):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = str(chat_id if chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", ""))
 
     if not token or not chat_id:
         print(
@@ -1786,9 +1929,9 @@ def telegram_post(message, timeout=20):
         return False
 
 
-def telegram_post_photo(message, photo, timeout=30):
+def telegram_post_photo(message, photo, timeout=30, chat_id=None):
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    chat_id = str(chat_id if chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", ""))
 
     if not token or not chat_id:
         print(
@@ -1856,12 +1999,7 @@ def send_telegram(sym, event, atr_pct):
     )
 
     dt = signal_time.strftime("%d.%m.%Y %H:%M")
-
-    level_age_days = max(
-        0,
-        int((event["touch"] - event["time"]) // 86400)
-    )
-
+    level_age_days = max(0, int((event["touch"] - event["time"]) // 86400))
     timeframe = event.get("timeframe", "1D")
 
     message = (
@@ -1876,34 +2014,47 @@ def send_telegram(sym, event, atr_pct):
         "━━━━━━━━━━━━━━"
     )
 
-    # First try to send the chart with the signal caption.
+    targets = telegram_target_ids()
+    if not targets:
+        print("[TELEGRAM] No recipients configured", flush=True)
+        return False
+
     try:
         chart = make_signal_chart(event)
-
-        if telegram_post_photo(message, chart):
-            print(
-                f"[TELEGRAM] Sent chart: {sym} | {timeframe}",
-                flush=True
-            )
-            return True
-
     except Exception as exc:
+        chart = None
         print(
-            f"[CHART] Cannot create chart for {sym}: "
-            f"{type(exc).__name__}: {exc}",
+            f"[CHART] Cannot create chart for {sym}: {type(exc).__name__}: {exc}",
             flush=True
         )
 
-    # If chart creation or photo delivery failed,
-    # send the original text notification.
-    if telegram_post(message):
-        print(
-            f"[TELEGRAM] Sent text fallback: {sym} | {timeframe}",
-            flush=True
-        )
-        return True
+    # Send independently to each opted-in user. If photo delivery fails for
+    # one recipient, fall back to text for that recipient only.
+    delivered = 0
+    for chat_id in targets:
+        sent = False
+        if chart is not None:
+            try:
+                sent = telegram_post_photo(message, chart, chat_id=chat_id)
+            except Exception as exc:
+                print(
+                    f"[TELEGRAM] Chart send failed for {chat_id}: {type(exc).__name__}: {exc}",
+                    flush=True
+                )
+        if not sent:
+            sent = telegram_post(message, chat_id=chat_id)
+        if sent:
+            delivered += 1
+        else:
+            print(f"[TELEGRAM] Delivery failed for chat_id={chat_id}", flush=True)
 
-    return False
+    print(
+        f"[TELEGRAM] Signal {sym} | {timeframe}: delivered to {delivered}/{len(targets)} recipients",
+        flush=True
+    )
+    # Preserve the scanner's existing seen-state behavior based on delivery
+    # to at least one configured recipient (normally the owner chat).
+    return delivered > 0
 
 
 def send_telegram_test():
@@ -2350,6 +2501,9 @@ def main():
         f"http_retries={HTTP_RETRIES}",
         flush=True
     )
+
+    # Register /start and /stop commands before scanning and sending alerts.
+    register_telegram_subscribers()
 
     if os.getenv("TELEGRAM_TEST") == "1":
         test_ok = send_telegram_test()
