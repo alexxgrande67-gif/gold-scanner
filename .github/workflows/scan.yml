@@ -106,6 +106,10 @@ jobs:
 
           git add state.json
 
+          if [ -f subscribers.json ]; then
+            git add subscribers.json
+          fi
+
           if [ -f settings.json ]; then
             git add settings.json
           fi
