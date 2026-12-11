@@ -1,23 +1,9 @@
+
 name: GOLD SCANNER - external and manual запуск
 
 on:
   workflow_dispatch:
     inputs:
-      daily_levels:
-        description: '1D: swing,minSwingAtr,mergeAtr,leaveAtr (e.g. 1,1,0.5,0.5; blank positions keep saved values)'
-        required: false
-        type: string
-        default: ''
-      four_hour_levels:
-        description: '4H: swing,minSwingAtr,mergeAtr,leaveAtr (e.g. 1,1,0.5,0.5; blank positions keep saved values)'
-        required: false
-        type: string
-        default: ''
-      min_level_age_days:
-        description: 'Minimum level age in days: 1D,4H (1-365; e.g. 5,1; blank positions keep saved values)'
-        required: false
-        type: string
-        default: ''
       telegram_test:
         description: 'Send Telegram test message'
         required: false
@@ -55,26 +41,26 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TEST: ${{ inputs.telegram_test && '1' || '0' }}
           MAX_MONITORED: '1000'
-          MANUAL_DAILY_LEVELS: ${{ inputs.daily_levels }}
-          MANUAL_4H_LEVELS: ${{ inputs.four_hour_levels }}
-          MANUAL_MIN_LEVEL_AGE_DAYS: ${{ inputs.min_level_age_days }}
         run: python scanner.py
 
-      - name: Save scanner state, caches, and settings
-        if: always()
+      - name: Save scanner state and caches
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          for file in state.json daily_cache.json 4h_cache.json settings.json; do
-            if [ -f "$file" ]; then
-              git add "$file"
-            fi
-          done
+          git add state.json
+
+          if [ -f daily_cache.json ]; then
+            git add daily_cache.json
+          fi
+
+          if [ -f 4h_cache.json ]; then
+            git add 4h_cache.json
+          fi
 
           if ! git diff --cached --quiet; then
-            git commit -m "Update scanner state, caches and settings [skip ci]"
-            git push origin HEAD:main
+            git commit -m "Update scanner state and caches [skip ci]"
+            git push
           else
-            echo "No state, cache, or settings changes to save."
+            echo "No state or cache changes to save."
           fi
