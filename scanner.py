@@ -51,13 +51,147 @@ _four_hour_cache = {
 }
 _four_hour_cache_lock = threading.Lock()
 
-# False-breakout parameters
-FB = {
-    "swing": 1,
-    "minSwingAtr": 1,
-    "mergeAtr": 0.5,
-    "leaveAtr": 0.5
+# Independent false-breakout parameters for daily and 4H levels.
+# The repository's existing settings.json schema is preserved:
+# daily, 4h, and min_level_age_days.{1D,4H}.
+# Manual workflow inputs update only supplied fields; later scheduled/external
+# runs load the saved values because their inputs are empty.
+SETTINGS_FILE = Path("settings.json")
+DEFAULT_SETTINGS = {
+    "fb_1d": {
+        "swing": 1,
+        "minSwingAtr": 1.0,
+        "mergeAtr": 0.5,
+        "leaveAtr": 0.5
+    },
+    "fb_4h": {
+        "swing": 1,
+        "minSwingAtr": 1.0,
+        "mergeAtr": 0.5,
+        "leaveAtr": 0.5
+    },
+    "min_level_age_1d_days": 5.0,
+    "min_level_age_4h_days": 1.0
 }
+
+
+def _load_saved_settings():
+    settings = json.loads(json.dumps(DEFAULT_SETTINGS))
+    if not SETTINGS_FILE.exists():
+        return settings
+
+    try:
+        with SETTINGS_FILE.open("r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            raise ValueError("settings.json root must be an object")
+
+        # Read the repository's established JSON structure.
+        daily = saved.get("daily", {})
+        four_hour = saved.get("4h", {})
+        if isinstance(daily, dict):
+            settings["fb_1d"].update(daily)
+        if isinstance(four_hour, dict):
+            settings["fb_4h"].update(four_hour)
+
+        ages = saved.get("min_level_age_days", {})
+        if isinstance(ages, dict):
+            if "1D" in ages:
+                settings["min_level_age_1d_days"] = ages["1D"]
+            if "4H" in ages:
+                settings["min_level_age_4h_days"] = ages["4H"]
+
+        # Backward compatibility with an interim settings format, if present.
+        for section in ("fb_1d", "fb_4h"):
+            if isinstance(saved.get(section), dict):
+                settings[section].update(saved[section])
+        for key in ("min_level_age_1d_days", "min_level_age_4h_days"):
+            if key in saved:
+                settings[key] = saved[key]
+
+    except Exception as exc:
+        raise RuntimeError(f"Cannot read settings.json: {exc}") from exc
+    return settings
+
+
+def _validated_int(value, name, minimum=1):
+    try:
+        numeric = float(value)
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise ValueError
+        result = int(numeric)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid integer setting {name}: {value!r}")
+    if result < minimum:
+        raise ValueError(f"{name} must be greater than or equal to {minimum}")
+    return result
+
+
+def _validated_float(value, name, minimum=0.0):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid numeric setting {name}: {value!r}")
+    if not math.isfinite(result) or result < minimum:
+        raise ValueError(f"{name} must be finite and greater than or equal to {minimum}")
+    return result
+
+
+_SETTINGS = _load_saved_settings()
+_ENV_SETTING_MAP = {
+    "FB_1D_SWING": ("fb_1d", "swing", "int"),
+    "FB_1D_MIN_SWING_ATR": ("fb_1d", "minSwingAtr", "float"),
+    "FB_1D_MERGE_ATR": ("fb_1d", "mergeAtr", "float"),
+    "FB_1D_LEAVE_ATR": ("fb_1d", "leaveAtr", "float"),
+    "FB_4H_SWING": ("fb_4h", "swing", "int"),
+    "FB_4H_MIN_SWING_ATR": ("fb_4h", "minSwingAtr", "float"),
+    "FB_4H_MERGE_ATR": ("fb_4h", "mergeAtr", "float"),
+    "FB_4H_LEAVE_ATR": ("fb_4h", "leaveAtr", "float")
+}
+_SETTINGS_CHANGED = False
+for _env_name, (_section, _key, _kind) in _ENV_SETTING_MAP.items():
+    _raw = os.getenv(_env_name)
+    if _raw not in (None, ""):
+        _validator = _validated_int if _kind == "int" else _validated_float
+        _SETTINGS[_section][_key] = _validator(_raw, _env_name)
+        _SETTINGS_CHANGED = True
+
+_age_raw = os.getenv("MIN_LEVEL_AGE_DAYS")
+if _age_raw not in (None, ""):
+    _parts = [part.strip() for part in _age_raw.split(",")]
+    if len(_parts) != 2:
+        raise ValueError("MIN_LEVEL_AGE_DAYS must contain exactly two comma-separated values (1D,4H)")
+    _SETTINGS["min_level_age_1d_days"] = _validated_float(_parts[0], "MIN_LEVEL_AGE_DAYS 1D")
+    _SETTINGS["min_level_age_4h_days"] = _validated_float(_parts[1], "MIN_LEVEL_AGE_DAYS 4H")
+    _SETTINGS_CHANGED = True
+
+FB_1D = dict(_SETTINGS["fb_1d"])
+FB_4H = dict(_SETTINGS["fb_4h"])
+MIN_LEVEL_AGE_1D_DAYS = _validated_float(_SETTINGS["min_level_age_1d_days"], "saved 1D minimum level age")
+MIN_LEVEL_AGE_4H_DAYS = _validated_float(_SETTINGS["min_level_age_4h_days"], "saved 4H minimum level age")
+
+if _SETTINGS_CHANGED:
+    # Write back using the exact established settings.json layout. Keep its
+    # version field (and any unrelated top-level fields) intact.
+    _saved_document = {}
+    if SETTINGS_FILE.exists():
+        with SETTINGS_FILE.open("r", encoding="utf-8") as f:
+            _saved_document = json.load(f)
+    if not isinstance(_saved_document, dict):
+        _saved_document = {}
+    _saved_document["version"] = _saved_document.get("version", 1)
+    _saved_document["daily"] = dict(FB_1D)
+    _saved_document["4h"] = dict(FB_4H)
+    _saved_document["min_level_age_days"] = {
+        "1D": MIN_LEVEL_AGE_1D_DAYS,
+        "4H": MIN_LEVEL_AGE_4H_DAYS
+    }
+    with SETTINGS_FILE.open("w", encoding="utf-8") as f:
+        json.dump(_saved_document, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    print("[SETTINGS] Manual values saved to existing settings.json format", flush=True)
+else:
+    print("[SETTINGS] Loaded persisted values from settings.json", flush=True)
 
 TOP_UNIVERSE = 1000
 MAX_MONITORED = int(os.getenv("MAX_MONITORED", "1000"))
@@ -1285,9 +1419,9 @@ def atr_series(days, period=14):
     return out
 
 
-def fb_events(days):
+def fb_events(days, fb_config):
     n = len(days)
-    L = FB["swing"]
+    L = fb_config["swing"]
 
     atr = atr_series(days, 14)
     ev = [None] * n
@@ -1337,13 +1471,13 @@ def fb_events(days):
 
         strong_h = (
             is_h
-            and hp - sw_lo >= a * FB["minSwingAtr"]
+            and hp - sw_lo >= a * fb_config["minSwingAtr"]
             and max_a < hp
         )
 
         strong_l = (
             is_l
-            and sw_hi - lp >= a * FB["minSwingAtr"]
+            and sw_hi - lp >= a * fb_config["minSwingAtr"]
             and min_a > lp
         )
 
@@ -1372,7 +1506,7 @@ def fb_events(days):
     return ev, atr
 
 
-def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
+def fb_compute(days, m5, now_ms=None, interval_seconds=86400, fb_config=None):
     """
     Build levels on the selected timeframe and detect their
     false-breakout/touch events using 5-minute candles.
@@ -1385,8 +1519,11 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
     as the level formation timeframe.
     """
 
+    if fb_config is None:
+        raise ValueError("fb_config must be supplied for the selected timeframe")
+
     n = len(days)
-    L = FB["swing"]
+    L = fb_config["swing"]
 
     if n < L * 2 + 20:
         return {
@@ -1394,7 +1531,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
             "events": []
         }
 
-    ev, atr = fb_events(days)
+    ev, atr = fb_events(days, fb_config)
 
     H = []
     Lo = []
@@ -1402,7 +1539,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
     def add(arr, side, it, a):
         if any(
             abs(x["price"] - it["price"])
-            <= a * FB["mergeAtr"]
+            <= a * fb_config["mergeAtr"]
             for x in arr
         ):
             return
@@ -1490,7 +1627,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400):
             or b["time"] + 300 <= now_sec
         )
 
-        D = FB["leaveAtr"] * (
+        D = fb_config["leaveAtr"] * (
             atr[cur - 1] or atr[cur] or 0
         )
 
@@ -2082,7 +2219,8 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         daily_result = fb_compute(
             days,
             m5,
-            interval_seconds=86400
+            interval_seconds=86400,
+            fb_config=FB_1D
         )
 
         # ----------------------------------------------------
@@ -2094,7 +2232,8 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
         four_hour_result = fb_compute(
             four_hours,
             m5,
-            interval_seconds=14400
+            interval_seconds=14400,
+            fb_config=FB_4H
         )
 
         discovered = []
@@ -2121,7 +2260,7 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
                     event["touch"] - event["time"]
                 )
 
-                if level_age_seconds < 5 * 86400:
+                if level_age_seconds < MIN_LEVEL_AGE_1D_DAYS * 86400:
                     continue
 
                 _attach_chart_candle(
@@ -2155,7 +2294,7 @@ def process_symbol(exchange, sym, is_new_symbol, seen_snapshot):
                     event["touch"] - event["time"]
                 )
 
-                if level_age_seconds < 24 * 3600:
+                if level_age_seconds < MIN_LEVEL_AGE_4H_DAYS * 86400:
                     continue
 
                 _attach_chart_candle(
@@ -2201,12 +2340,11 @@ def main():
     )
 
     print(
-        f"[CONFIG] swing={FB['swing']}; "
-        f"minSwingAtr={FB['minSwingAtr']}; "
-        f"mergeAtr={FB['mergeAtr']}; "
-        f"leaveAtr={FB['leaveAtr']}; "
-        f"daily=1D; "
-        f"additional=4H; "
+        f"[CONFIG] 1D={FB_1D}; "
+        f"1D_min_level_age_days={MIN_LEVEL_AGE_1D_DAYS}; "
+        f"4H={FB_4H}; "
+        f"4H_min_level_age_days={MIN_LEVEL_AGE_4H_DAYS}; "
+        f"signal_freshness_minutes=15; "
         f"max_monitored={MAX_MONITORED}; "
         f"workers={SCAN_WORKERS}; "
         f"http_retries={HTTP_RETRIES}",
