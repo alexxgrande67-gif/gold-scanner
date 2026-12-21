@@ -1,7 +1,13 @@
 {
   "version": 1,
-  "update_offset": 282689456,
+  "update_offset": 282689457,
   "subscribers": [
+    {
+      "chat_id": 577492922,
+      "first_name": "Mikl",
+      "username": "MiklSv",
+      "subscribed_at": 1797847260
+    },
     {
       "chat_id": 1734371132,
       "first_name": "Monika Gold",
