@@ -1648,7 +1648,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400, fb_config=None):
                     "side": "H",
                     "price": x["price"],
                     "time": x["time"],
-                    "touch": b["time"]
+                    "touch": b["time"] + 300
                 })
 
                 continue
@@ -1678,7 +1678,7 @@ def fb_compute(days, m5, now_ms=None, interval_seconds=86400, fb_config=None):
                     "side": "L",
                     "price": x["price"],
                     "time": x["time"],
-                    "touch": b["time"]
+                    "touch": b["time"] + 300
                 })
 
                 continue
@@ -1993,11 +1993,9 @@ def send_telegram(sym, event, atr_pct):
         else "ЛОНГ 🟢"
     )
 
-    # Exchange candle timestamps mark the 5-minute candle OPEN.
-    # The event is confirmed only after that candle closes, so display
-    # its actual close time (open timestamp + 300 seconds).
+    # event["touch"] is the 5-minute candle CLOSE timestamp.
     signal_time = datetime.fromtimestamp(
-        event["touch"] + 300,
+        event["touch"],
         tz=ZoneInfo("Asia/Tbilisi")
     )
 
@@ -2123,16 +2121,16 @@ def _attach_chart_candle(event, timeframe_bars, interval_seconds):
         candle_start = int(bar["time"])
         candle_end = candle_start + interval_seconds
 
-        if candle_start <= touch_time < candle_end:
+        if candle_start < touch_time <= candle_end:
             signal_index = i
             break
 
-    # Fallback: latest candle that started before signal time.
+    # Fallback: latest candle that started before the signal close time.
     if signal_index is None:
         candidates = [
             i
             for i, bar in enumerate(timeframe_bars)
-            if int(bar["time"]) <= touch_time
+            if int(bar["time"]) < touch_time
         ]
 
         if not candidates:
